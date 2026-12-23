@@ -11,9 +11,10 @@ import multer from 'multer'
 import { z } from 'zod'
 import { connectDatabase } from './db.js'
 import { Appointment, AuditLog, Case, Consultation, Department, Document, Doctor, Hospital, Patient, Queue, RecordVersion, Registration, RefreshToken, User } from './models.js'
+import { evaluateRisk, extractStructuredFindings, generateQuestions, type CaseResponseEntry, type PatientContextInput, type RiskLevel } from './caseEngine.js'
 
 export type Role = 'PATIENT' | 'DOCTOR' | 'DOCUMENTATION_STAFF'
-export type RiskLevel = 'LOW' | 'MODERATE' | 'POTENTIALLY_URGENT' | 'EMERGENCY'
+export type { RiskLevel }
 export const CaseStatus = { DRAFT: 'DRAFT', IN_PROGRESS: 'IN_PROGRESS', AI_ASSESSMENT_COMPLETE: 'AI_ASSESSMENT_COMPLETE', READY_FOR_CONSULTATION: 'READY_FOR_CONSULTATION', CONSULTATION_IN_PROGRESS: 'CONSULTATION_IN_PROGRESS', CONSULTATION_COMPLETED: 'CONSULTATION_COMPLETED' } as const
 export const DocumentStatus = { UPLOADED: 'UPLOADED', PROCESSING: 'PROCESSING', REVIEW_REQUIRED: 'REVIEW_REQUIRED', REVIEWED: 'REVIEWED', VERIFIED: 'VERIFIED', REJECTED: 'REJECTED' } as const
 
@@ -33,9 +34,26 @@ app.use(cors({ origin: true, credentials: true }))
 app.use(express.json({ limit: '2mb' }))
 const upload = multer({ dest: uploadDirectory, limits: { fileSize: 10 * 1024 * 1024 }, fileFilter: (_request, file, callback) => callback(null, ['application/pdf', 'image/jpeg', 'image/png'].includes(file.mimetype)) })
 
-export function riskForText(text: string): RiskLevel { if (/chest pain|chest discomfort|difficulty breathing|shortness of breath|fainted|unconscious|stroke/i.test(text)) return 'EMERGENCY'; if (/severe pain|persistent vomiting|high fever|blood in/i.test(text)) return 'POTENTIALLY_URGENT'; if (/pain|vomit|dizz/i.test(text)) return 'MODERATE'; return 'LOW' }
-function actionForRisk(level: RiskLevel) { return level === 'EMERGENCY' ? 'SEEK_EMERGENCY_CARE' : level === 'POTENTIALLY_URGENT' ? 'PROMPT_CLINICAL_ATTENTION' : level === 'MODERATE' ? 'ROUTINE_CARE_WITH_WARNING' : 'ROUTINE_CARE' }
-export function structuredFindings(complaint: string) { const text = complaint.toLowerCase(); const symptoms = ['stomach', 'abdomen', 'abdominal'].some(word => text.includes(word)) ? ['stomach pain'] : []; if (text.includes('nausea')) symptoms.push('nausea'); if (text.includes('cough')) symptoms.push('cough'); if (text.includes('dizz')) symptoms.push('dizziness'); const duration = text.match(/\d+\s*(?:days?|weeks?)/)?.[0] ?? null; return { symptoms: symptoms.length ? symptoms : ['reported concern'], location: symptoms.includes('stomach pain') ? 'abdomen' : null, duration, severity: null, onset: duration ? 'recent' : null, associatedSymptoms: symptoms.filter(item => item !== 'stomach pain'), relevantHistory: [], medications: [], allergies: [], clinicalContext: symptoms.includes('stomach pain') || symptoms.includes('nausea') ? 'Gastrointestinal' : 'General Medicine', recommendedDepartment: symptoms.includes('stomach pain') || symptoms.includes('nausea') ? 'Gastroenterology' : 'General Medicine', uncertainties: [], confidence: 0.92 } }
+export function riskForText(text: string): RiskLevel { return evaluateRisk(text).level }
+export function structuredFindings(complaint: string, patientContext?: PatientContextInput) { return extractStructuredFindings(complaint, patientContext) }
+async function findDepartmentByName(name: string) {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return Department.findOne({ name: new RegExp(`^${escaped}$`, 'i') }).lean()
+}
+function mergeResponses(existing: CaseResponseEntry[] = [], incoming: CaseResponseEntry[] = []): CaseResponseEntry[] {
+  const result = [...existing]
+  for (const entry of incoming) {
+    if (entry.questionId) {
+      const idx = result.findIndex(item => item.questionId === entry.questionId)
+      if (idx >= 0) {
+        result[idx] = { ...entry, createdAt: new Date() }
+        continue
+      }
+    }
+    result.push({ ...entry, createdAt: new Date() })
+  }
+  return result
+}
 function hash(value: string) { return crypto.createHash('sha256').update(value).digest('hex') }
 function accessToken(user: TokenPayload) { return jwt.sign(user, jwtSecret, { expiresIn: '15m' }) }
 async function audit(actorId: string | undefined, action: string, entityType: string, entityId: string, metadata?: unknown) { await AuditLog.create({ actorId, action, entityType, entityId, metadata }).catch(() => undefined) }
@@ -60,18 +78,547 @@ app.get('/patients/me/cases', requireAuth, requireRole('PATIENT'), async (reques
 app.get('/patients/me/documents', requireAuth, requireRole('PATIENT'), async (request: AuthRequest, response, next) => { try { response.json(await Document.find({ patientId: request.auth!.patientId }).sort({ createdAt: -1 }).lean()) } catch (error) { next(error) } })
 app.get('/patients/me/history', requireAuth, requireRole('PATIENT'), async (request: AuthRequest, response, next) => { try { const patient = await patientOf(request); if (!patient) return response.status(404).json({ error: 'Patient profile not found' }); const [cases, documents, consultations, appointments, queues, registrations] = await Promise.all([Case.find({ patientId: patient._id }).sort({ createdAt: -1 }).lean(), Document.find({ patientId: patient._id, processingStatus: 'VERIFIED' }).sort({ createdAt: -1 }).lean(), Consultation.find({ patientId: patient._id }).sort({ createdAt: -1 }).lean(), Appointment.find({ patientId: patient._id }).sort({ scheduledAt: 1 }).lean(), Queue.find({ patientId: patient._id }).sort({ createdAt: -1 }).lean(), Registration.find({ patientId: patient._id }).sort({ createdAt: -1 }).lean()]); response.json({ abhaId: patient.abhaId, cases, documents, consultations, appointments, queues, registrations }) } catch (error) { next(error) } })
 app.get('/departments', requireAuth, async (_request, response, next) => { try { response.json(await Department.find().sort({ name: 1 }).lean()) } catch (error) { next(error) } })
+app.get('/hospitals', requireAuth, async (_request, response, next) => { try { response.json(await Hospital.find().sort({ name: 1 }).lean()) } catch (error) { next(error) } })
 
-app.post('/cases', requireAuth, requireRole('PATIENT'), async (request: AuthRequest, response, next) => { try { const complaint = z.string().min(3).max(4000).parse(request.body?.complaint); const patient = await patientOf(request); if (!patient) return response.status(404).json({ error: 'Patient profile not found' }); const findings = structuredFindings(complaint); const riskLevel = riskForText(complaint); const department: any = await Department.findOne({ name: new RegExp(findings.recommendedDepartment, 'i') }).lean(); const item: any = await Case.create({ _id: `CK-${new Date().getFullYear()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`, patientId: String(patient._id), departmentId: department?._id?.toString(), status: riskLevel === 'EMERGENCY' ? CaseStatus.IN_PROGRESS : CaseStatus.AI_ASSESSMENT_COMPLETE, complaint, aiFindings: findings, riskLevel, symptoms: findings.symptoms.map(name => ({ name })), riskAssessments: [{ level: riskLevel, action: actionForRisk(riskLevel), acknowledged: false }] }); await audit(request.auth!.sub, 'CASE_CREATED', 'Case', item._id, { riskLevel }); response.status(201).json({ ...item.toObject(), department }) } catch (error) { next(error) } })
+app.post('/cases', requireAuth, requireRole('PATIENT'), async (request: AuthRequest, response, next) => {
+  try {
+    const body = z.object({
+      complaint: z.string().trim().min(3).max(4000),
+      patientContext: z.object({
+        conditions: z.array(z.string()).optional(),
+        medications: z.string().optional(),
+        allergies: z.string().optional(),
+        additionalNotes: z.string().optional(),
+      }).optional(),
+      hospitalId: z.string().optional(),
+      entryMode: z.enum(['STANDALONE', 'HOSPITAL_INTEGRATED']).optional(),
+    }).parse(request.body)
+    const patient = await patientOf(request)
+    if (!patient) return response.status(404).json({ error: 'Patient profile not found' })
+    const findings = structuredFindings(body.complaint, body.patientContext)
+    const riskDetails = evaluateRisk(body.complaint, [], body.patientContext)
+    const questions = generateQuestions(findings)
+    const department: any = await findDepartmentByName(findings.recommendedDepartment)
+    const hospital: any = body.hospitalId
+      ? await Hospital.findById(body.hospitalId).lean()
+      : department?.hospitalId
+        ? await Hospital.findById(department.hospitalId).lean()
+        : await Hospital.findOne().lean()
+    const item: any = await Case.create({
+      _id: `CK-${new Date().getFullYear()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+      patientId: String(patient._id),
+      hospitalId: hospital?._id?.toString(),
+      departmentId: department?._id?.toString(),
+      status: riskDetails.level === 'EMERGENCY' ? CaseStatus.IN_PROGRESS : CaseStatus.AI_ASSESSMENT_COMPLETE,
+      complaint: body.complaint,
+      aiFindings: findings,
+      riskLevel: riskDetails.level,
+      riskDetails,
+      questions,
+      patientContext: body.patientContext ?? {},
+      carePath: { entryMode: body.entryMode ?? 'STANDALONE', recommendedDepartment: findings.recommendedDepartment },
+      symptoms: findings.symptoms.map(name => ({ name })),
+      riskAssessments: [{ ...riskDetails, acknowledged: false, createdAt: new Date() }],
+    })
+    await audit(request.auth!.sub, 'CASE_CREATED', 'Case', item._id, { riskLevel: riskDetails.level, recommendedDepartment: findings.recommendedDepartment })
+    response.status(201).json({ ...item.toObject(), department, hospital })
+  } catch (error) { next(error) }
+})
+
+app.put('/cases/:id', requireAuth, requireRole('PATIENT'), async (request: AuthRequest, response, next) => {
+  try {
+    const item: any = await ownedCase(request, String(request.params.id))
+    if (!item) return response.status(404).json({ error: 'Case not found or not authorized' })
+    const body = z.object({
+      complaint: z.string().trim().min(3).max(4000).optional(),
+      symptoms: z.array(z.string().trim().min(1)).optional(),
+      location: z.string().trim().nullable().optional(),
+      duration: z.string().trim().nullable().optional(),
+      onset: z.string().trim().nullable().optional(),
+      severity: z.string().trim().nullable().optional(),
+      recommendedDepartment: z.string().trim().optional(),
+      patientContext: z.object({
+        conditions: z.array(z.string()).optional(),
+        medications: z.string().optional(),
+        allergies: z.string().optional(),
+        additionalNotes: z.string().optional(),
+      }).optional(),
+      hospitalId: z.string().optional(),
+    }).parse(request.body)
+
+    const nextComplaint = body.complaint ?? String(item.complaint ?? '')
+    const nextContext: PatientContextInput = { ...(item.patientContext ?? {}), ...(body.patientContext ?? {}) }
+    const recomputed = structuredFindings(nextComplaint, nextContext)
+    const prevFindings = item.aiFindings ?? {}
+
+    const nextFindings = {
+      ...recomputed,
+      symptoms: body.symptoms?.length ? Array.from(new Set(body.symptoms)) : (body.complaint ? recomputed.symptoms : (prevFindings.symptoms ?? recomputed.symptoms)),
+      location: body.location !== undefined ? (body.location || null) : (body.complaint ? recomputed.location : (prevFindings.location ?? recomputed.location)),
+      duration: body.duration !== undefined ? (body.duration || null) : (body.complaint ? recomputed.duration : (prevFindings.duration ?? recomputed.duration)),
+      onset: body.onset !== undefined ? (body.onset || null) : (body.complaint ? recomputed.onset : (prevFindings.onset ?? recomputed.onset)),
+      severity: body.severity !== undefined ? (body.severity || null) : (body.complaint ? recomputed.severity : (prevFindings.severity ?? recomputed.severity)),
+      recommendedDepartment: body.recommendedDepartment ?? recomputed.recommendedDepartment,
+    }
+    nextFindings.associatedSymptoms = nextFindings.symptoms.slice(1)
+    nextFindings.uncertainties = nextFindings.uncertainties.filter((entry: string) => {
+      if (nextFindings.duration && /duration/i.test(entry)) return false
+      if (nextFindings.severity && /severity/i.test(entry)) return false
+      if (nextFindings.location && /location/i.test(entry)) return false
+      if (nextFindings.medications.length && /medications/i.test(entry)) return false
+      if (nextFindings.allergies.length && /allergy/i.test(entry)) return false
+      return true
+    })
+
+    const riskDetails = evaluateRisk(nextComplaint, (item.responses ?? []) as CaseResponseEntry[], nextContext)
+    const questions = generateQuestions(nextFindings)
+    const department: any = await findDepartmentByName(nextFindings.recommendedDepartment)
+    const hospitalId = body.hospitalId ?? item.hospitalId ?? department?.hospitalId
+    const hospital: any = hospitalId ? await Hospital.findById(hospitalId).lean() : null
+
+    const update: Record<string, unknown> = {
+      complaint: nextComplaint,
+      aiFindings: nextFindings,
+      patientContext: nextContext,
+      symptoms: nextFindings.symptoms.map((name: string) => ({ name })),
+      riskLevel: riskDetails.level,
+      riskDetails,
+      questions,
+      hospitalId: hospital?._id?.toString() ?? item.hospitalId,
+      carePath: { ...(item.carePath ?? {}), recommendedDepartment: nextFindings.recommendedDepartment },
+    }
+    if (department && riskDetails.level !== 'EMERGENCY') {
+      update.departmentId = String(department._id)
+    }
+
+    const updated: any = await Case.findByIdAndUpdate(item._id, {
+      $set: update,
+      $push: { riskAssessments: { ...riskDetails, acknowledged: false, createdAt: new Date() } },
+    }, { new: true }).lean()
+
+    await audit(request.auth!.sub, 'CASE_UPDATED', 'Case', item._id, { riskLevel: riskDetails.level, updatedFields: Object.keys(body) })
+    response.json({ ...updated, department, hospital })
+  } catch (error) { next(error) }
+})
+
 app.get('/cases/:id', requireAuth, async (request: AuthRequest, response, next) => { try { const item = await ownedCase(request, String(request.params.id)); item ? response.json(item) : response.status(404).json({ error: 'Case not found or not authorized' }) } catch (error) { next(error) } })
-app.post('/cases/:id/responses', requireAuth, requireRole('PATIENT'), async (request: AuthRequest, response, next) => { try { const item = await ownedCase(request, String(request.params.id)); if (!item) return response.status(404).json({ error: 'Case not found or not authorized' }); const answer = request.body?.answer; await Case.updateOne({ _id: item._id }, { $push: { responses: { questionId: request.body?.questionId, answer, createdAt: new Date() } } }); response.status(201).json({ caseId: item._id, answer }) } catch (error) { next(error) } })
-app.post('/cases/:id/risk-assessment', requireAuth, requireRole('PATIENT'), async (request: AuthRequest, response, next) => { try { const item: any = await ownedCase(request, String(request.params.id)); if (!item) return response.status(404).json({ error: 'Case not found or not authorized' }); const level = riskForText(`${item.complaint ?? ''} ${JSON.stringify(item.responses ?? [])}`); const assessment = { level, action: actionForRisk(level), acknowledged: Boolean(request.body?.acknowledged), createdAt: new Date() }; await Case.updateOne({ _id: item._id }, { $set: { riskLevel: level }, $push: { riskAssessments: assessment } }); response.json({ ...assessment, emergency: level === 'EMERGENCY' }) } catch (error) { next(error) } })
-app.post('/cases/:id/department', requireAuth, requireRole('PATIENT'), async (request: AuthRequest, response, next) => { try { const item: any = await ownedCase(request, String(request.params.id)); const departmentId = z.string().min(1).parse(request.body?.departmentId); if (!item) return response.status(404).json({ error: 'Case not found or not authorized' }); if (item.riskLevel === 'EMERGENCY') return response.status(409).json({ error: 'Emergency cases cannot be routed through ordinary departments' }); const updated = await Case.findByIdAndUpdate(item._id, { departmentId }, { new: true }).lean(); response.json(updated) } catch (error) { next(error) } })
-app.post('/cases/:id/summary', requireAuth, requireRole('PATIENT'), async (request: AuthRequest, response, next) => { try { const item: any = await ownedCase(request, String(request.params.id)); if (!item) return response.status(404).json({ error: 'Case not found or not authorized' }); if (item.riskLevel === 'EMERGENCY') return response.status(409).json({ error: 'Emergency guidance must be followed before routine handoff' }); const content = { ...(item.aiFindings ?? {}), mainComplaint: item.complaint, riskLevel: item.riskLevel, disclaimer: 'AI organizes information; a clinician provides diagnosis and treatment.' }; await Case.findByIdAndUpdate(item._id, { status: CaseStatus.READY_FOR_CONSULTATION, $push: { summaries: { content, confidence: 0.92, createdAt: new Date() } } }); response.json({ caseId: item._id, content, confidence: 0.92 }) } catch (error) { next(error) } })
 
-app.get('/doctor/dashboard', requireAuth, requireRole('DOCTOR'), async (_request, response, next) => { try { const [activeCases, reportsForReview, completedConsultations, recentPatients] = await Promise.all([Case.countDocuments({ status: { $in: [CaseStatus.READY_FOR_CONSULTATION, CaseStatus.CONSULTATION_IN_PROGRESS] } }), Document.countDocuments({ processingStatus: 'REVIEW_REQUIRED' }), Consultation.countDocuments({ status: 'COMPLETED' }), Patient.find().sort({ createdAt: -1 }).limit(5).select('name abhaId').lean()]); response.json({ activeCases, reportsForReview, completedConsultations, recentPatients }) } catch (error) { next(error) } })
-app.get('/doctor/cases', requireAuth, requireRole('DOCTOR'), async (_request, response, next) => { try { const cases: any[] = await Case.find({ status: { $in: [CaseStatus.READY_FOR_CONSULTATION, CaseStatus.CONSULTATION_IN_PROGRESS] } }).sort({ createdAt: -1 }).lean(); const patients = await Patient.find({ _id: { $in: cases.map(item => item.patientId) } }).lean(); response.json(cases.map(item => ({ ...item, patient: patients.find(patient => String(patient._id) === item.patientId) ?? null }))) } catch (error) { next(error) } })
-app.get('/doctor/cases/:id', requireAuth, requireRole('DOCTOR'), async (request, response, next) => { try { const item: any = await Case.findById(request.params.id).lean(); if (!item) return response.status(404).json({ error: 'Case not found' }); item.patient = await Patient.findById(item.patientId).lean(); item.documents = await Document.find({ caseId: item._id }).lean(); item.consultations = await Consultation.find({ caseId: item._id }).lean(); response.json(item) } catch (error) { next(error) } })
-app.post('/doctor/consultations', requireAuth, requireRole('DOCTOR'), async (request: AuthRequest, response, next) => { try { const doctor: any = await Doctor.findById(request.auth!.doctorId).lean(); const data = z.object({ caseId: z.string(), clinicalAssessment: z.string().optional(), clinicalNotes: z.string().optional(), diagnosis: z.array(z.object({ name: z.string().min(1), code: z.string().optional() })).default([]), prescription: z.unknown().optional(), investigations: z.array(z.unknown()).default([]), treatmentPlan: z.string().optional(), followUp: z.unknown().optional(), status: z.enum(['DRAFT', 'COMPLETED']).default('DRAFT') }).parse(request.body); const item: any = await Case.findById(data.caseId).lean(); if (!doctor || !item) return response.status(404).json({ error: 'Doctor or case not found' }); if (data.status === 'COMPLETED' && !data.diagnosis.length) return response.status(400).json({ error: 'Doctor confirmation requires at least one diagnosis' }); const consultation = await Consultation.create({ ...data, patientId: item.patientId, doctorId: String(doctor._id), completedAt: data.status === 'COMPLETED' ? new Date() : undefined }); await Case.findByIdAndUpdate(item._id, { status: data.status === 'COMPLETED' ? CaseStatus.CONSULTATION_COMPLETED : CaseStatus.CONSULTATION_IN_PROGRESS }); await audit(request.auth!.sub, 'CONSULTATION_CREATED', 'Consultation', String(consultation._id), { status: data.status }); response.status(201).json(consultation) } catch (error) { next(error) } })
+app.post('/cases/:id/responses', requireAuth, requireRole('PATIENT'), async (request: AuthRequest, response, next) => {
+  try {
+    const item: any = await ownedCase(request, String(request.params.id))
+    if (!item) return response.status(404).json({ error: 'Case not found or not authorized' })
+
+    const incoming: CaseResponseEntry[] = Array.isArray(request.body?.answers)
+      ? request.body.answers.map((entry: any) => ({
+        questionId: entry.questionId ? String(entry.questionId) : undefined,
+        prompt: entry.prompt ? String(entry.prompt) : undefined,
+        category: entry.category ? String(entry.category) : undefined,
+        answer: entry.answer,
+      }))
+      : [{
+        questionId: request.body?.questionId ? String(request.body.questionId) : undefined,
+        prompt: request.body?.prompt ? String(request.body.prompt) : undefined,
+        category: request.body?.category ? String(request.body.category) : undefined,
+        answer: request.body?.answer,
+      }]
+
+    const merged = mergeResponses((item.responses ?? []) as CaseResponseEntry[], incoming)
+    const riskDetails = evaluateRisk(String(item.complaint ?? ''), merged, item.patientContext ?? {})
+
+    // Enrich AI findings with structured duration/severity from responses
+    const nextFindings = { ...(item.aiFindings ?? {}) }
+    for (const entry of merged) {
+      if (entry.questionId === 'timeline_duration' && typeof entry.answer === 'string' && entry.answer.trim()) {
+        nextFindings.duration = entry.answer
+      }
+      if (entry.questionId === 'severity_scale' && typeof entry.answer === 'number') {
+        nextFindings.severity = entry.answer >= 75 ? `severe (${entry.answer}/100)` : entry.answer >= 40 ? `moderate (${entry.answer}/100)` : `mild (${entry.answer}/100)`
+      }
+    }
+    if (Array.isArray(nextFindings.uncertainties)) {
+      nextFindings.uncertainties = nextFindings.uncertainties.filter((entry: string) => {
+        if (nextFindings.duration && /duration/i.test(entry)) return false
+        if (nextFindings.severity && /severity/i.test(entry)) return false
+        return true
+      })
+    }
+
+    await Case.updateOne(
+      { _id: item._id },
+      {
+        $set: { responses: merged, riskLevel: riskDetails.level, riskDetails, aiFindings: nextFindings },
+        $push: { riskAssessments: { ...riskDetails, acknowledged: false, createdAt: new Date() } },
+      },
+    )
+
+    response.status(201).json({
+      caseId: item._id,
+      responses: merged,
+      aiFindings: nextFindings,
+      riskLevel: riskDetails.level,
+      riskDetails,
+      emergency: riskDetails.emergency,
+    })
+  } catch (error) { next(error) }
+})
+
+app.post('/cases/:id/risk-assessment', requireAuth, requireRole('PATIENT'), async (request: AuthRequest, response, next) => {
+  try {
+    const item: any = await ownedCase(request, String(request.params.id))
+    if (!item) return response.status(404).json({ error: 'Case not found or not authorized' })
+    const riskDetails = evaluateRisk(String(item.complaint ?? ''), (item.responses ?? []) as CaseResponseEntry[], item.patientContext ?? {})
+    const acknowledged = Boolean(request.body?.acknowledged)
+    const assessment = { ...riskDetails, acknowledged, createdAt: new Date() }
+    await Case.updateOne({ _id: item._id }, { $set: { riskLevel: riskDetails.level, riskDetails }, $push: { riskAssessments: assessment } })
+    if (acknowledged) {
+      await audit(request.auth!.sub, 'RISK_WARNING_ACKNOWLEDGED', 'Case', item._id, { level: riskDetails.level, reason: request.body?.reason })
+    }
+    response.json(assessment)
+  } catch (error) { next(error) }
+})
+
+app.post('/cases/:id/department', requireAuth, requireRole('PATIENT'), async (request: AuthRequest, response, next) => {
+  try {
+    const item: any = await ownedCase(request, String(request.params.id))
+    const departmentId = z.string().min(1).parse(request.body?.departmentId)
+    const acknowledged = Boolean(request.body?.acknowledged)
+    if (!item) return response.status(404).json({ error: 'Case not found or not authorized' })
+    if (item.riskLevel === 'EMERGENCY') {
+      return response.status(409).json({ error: 'Emergency cases cannot be routed through ordinary departments', emergency: true })
+    }
+    const targetDept: any = await Department.findById(departmentId).lean()
+    if (!targetDept) return response.status(404).json({ error: 'Selected department not found' })
+
+    const recommendedName = String(item.aiFindings?.recommendedDepartment ?? '')
+    const isUnrelated = Boolean(recommendedName && targetDept.name.toLowerCase() !== recommendedName.toLowerCase())
+
+    if (isUnrelated && !acknowledged && (item.riskLevel === 'MODERATE' || item.riskLevel === 'POTENTIALLY_URGENT')) {
+      return response.status(409).json({
+        requiresAcknowledgement: true,
+        riskLevel: item.riskLevel,
+        error: item.riskLevel === 'POTENTIALLY_URGENT'
+          ? `Your symptoms may require prompt ${recommendedName} attention. Please explicitly acknowledge before switching to ${targetDept.name}.`
+          : `We recommend ${recommendedName} based on your symptoms. Please confirm if you still want to switch to ${targetDept.name}.`,
+      })
+    }
+
+    const updated: any = await Case.findByIdAndUpdate(
+      item._id,
+      {
+        departmentId,
+        carePath: { ...(item.carePath ?? {}), selectedDepartment: targetDept.name, overrideAcknowledged: isUnrelated && acknowledged },
+      },
+      { new: true },
+    ).lean()
+    await audit(request.auth!.sub, 'DEPARTMENT_CHANGED', 'Case', item._id, { from: item.departmentId, to: departmentId, targetName: targetDept.name, acknowledged })
+    response.json({ ...updated, department: targetDept })
+  } catch (error) { next(error) }
+})
+
+app.post('/cases/:id/summary', requireAuth, requireRole('PATIENT'), async (request: AuthRequest, response, next) => {
+  try {
+    const item: any = await ownedCase(request, String(request.params.id))
+    if (!item) return response.status(404).json({ error: 'Case not found or not authorized' })
+    const riskDetails = evaluateRisk(String(item.complaint ?? ''), (item.responses ?? []) as CaseResponseEntry[], item.patientContext ?? {})
+    if (riskDetails.level === 'EMERGENCY') {
+      return response.status(409).json({ error: 'Emergency guidance must be followed before routine handoff', emergency: true, riskDetails })
+    }
+    const department: any = item.departmentId ? await Department.findById(item.departmentId).lean() : null
+    const hospital: any = item.hospitalId ? await Hospital.findById(item.hospitalId).lean() : null
+    const content = {
+      ...(item.aiFindings ?? {}),
+      mainComplaint: item.complaint,
+      riskLevel: riskDetails.level,
+      riskDetails,
+      responses: item.responses ?? [],
+      patientContext: item.patientContext ?? {},
+      selectedDepartment: department?.name ?? item.aiFindings?.recommendedDepartment ?? 'General Medicine',
+      hospitalName: hospital?.name ?? null,
+      disclaimer: 'CareKare AI organizes patient-provided information; a qualified doctor provides diagnosis and treatment.',
+    }
+    const confidence = Number(item.aiFindings?.confidence ?? 0.85)
+    await Case.findByIdAndUpdate(item._id, {
+      status: CaseStatus.READY_FOR_CONSULTATION,
+      riskLevel: riskDetails.level,
+      riskDetails,
+      $push: { summaries: { content, confidence, createdAt: new Date() } },
+    })
+    await audit(request.auth!.sub, 'CASE_SUMMARY_FINALIZED', 'Case', item._id, { riskLevel: riskDetails.level, department: content.selectedDepartment })
+    response.json({ caseId: item._id, status: CaseStatus.READY_FOR_CONSULTATION, content, confidence })
+  } catch (error) { next(error) }
+})
+
+const RISK_ORDER: Record<string, number> = { EMERGENCY: 0, POTENTIALLY_URGENT: 1, MODERATE: 2, LOW: 3 }
+
+app.get('/doctor/dashboard', requireAuth, requireRole('DOCTOR'), async (_request, response, next) => {
+  try {
+    const [activeCases, reportsForReview, completedConsultations, recentPatients] = await Promise.all([
+      Case.countDocuments({ status: { $in: [CaseStatus.READY_FOR_CONSULTATION, CaseStatus.CONSULTATION_IN_PROGRESS, CaseStatus.AI_ASSESSMENT_COMPLETE, CaseStatus.IN_PROGRESS] } }),
+      Document.countDocuments({ processingStatus: 'REVIEW_REQUIRED' }),
+      Consultation.countDocuments({ status: 'COMPLETED' }),
+      Patient.find().sort({ createdAt: -1 }).limit(5).select('name abhaId').lean(),
+    ])
+    response.json({ activeCases, reportsForReview, completedConsultations, recentPatients })
+  } catch (error) { next(error) }
+})
+
+app.get('/doctor/cases', requireAuth, requireRole('DOCTOR'), async (request, response, next) => {
+  try {
+    const statusParam = String(request.query.status ?? 'active').toLowerCase()
+    const riskParam = String(request.query.risk ?? '').toUpperCase()
+    const deptParam = String(request.query.department ?? '').trim()
+    const queryText = String(request.query.q ?? '').trim().toLowerCase()
+
+    const filter: Record<string, unknown> = {}
+    if (statusParam === 'active') {
+      filter.status = { $in: [CaseStatus.READY_FOR_CONSULTATION, CaseStatus.CONSULTATION_IN_PROGRESS, CaseStatus.AI_ASSESSMENT_COMPLETE, CaseStatus.IN_PROGRESS] }
+    } else if (statusParam === 'completed') {
+      filter.status = CaseStatus.CONSULTATION_COMPLETED
+    }
+    if (['LOW', 'MODERATE', 'POTENTIALLY_URGENT', 'EMERGENCY'].includes(riskParam)) {
+      filter.riskLevel = riskParam
+    }
+
+    const cases: any[] = await Case.find(filter).sort({ createdAt: -1 }).lean()
+    const patientIds = Array.from(new Set(cases.map(item => item.patientId).filter(Boolean)))
+    const deptIds = Array.from(new Set(cases.map(item => item.departmentId).filter(Boolean)))
+    const hospitalIds = Array.from(new Set(cases.map(item => item.hospitalId).filter(Boolean)))
+    const caseIds = cases.map(item => String(item._id))
+
+    const [patients, departments, hospitals, docs, consultations] = await Promise.all([
+      Patient.find({ _id: { $in: patientIds } }).lean(),
+      Department.find({ _id: { $in: deptIds } }).lean(),
+      Hospital.find({ _id: { $in: hospitalIds } }).lean(),
+      Document.find({ caseId: { $in: caseIds } }).select('caseId processingStatus').lean(),
+      Consultation.find({ caseId: { $in: caseIds } }).sort({ updatedAt: -1 }).select('caseId status updatedAt').lean(),
+    ])
+
+    let enriched = cases.map(item => {
+      const patient: any = patients.find(p => String(p._id) === item.patientId) ?? null
+      const department: any = departments.find(d => String(d._id) === item.departmentId) ?? null
+      const hospital: any = hospitals.find(h => String(h._id) === item.hospitalId) ?? null
+      const caseDocs = docs.filter((d: any) => d.caseId === String(item._id))
+      const latestConsult: any = consultations.find((c: any) => c.caseId === String(item._id)) ?? null
+      return {
+        ...item,
+        patient,
+        department,
+        hospital,
+        documentsCount: caseDocs.length,
+        pendingDocumentsCount: caseDocs.filter((d: any) => d.processingStatus === 'REVIEW_REQUIRED').length,
+        latestConsultationStatus: latestConsult?.status ?? null,
+      }
+    })
+
+    if (deptParam) {
+      const deptLower = deptParam.toLowerCase()
+      enriched = enriched.filter(item =>
+        String(item.departmentId ?? '') === deptParam ||
+        String(item.department?.name ?? item.aiFindings?.recommendedDepartment ?? '').toLowerCase() === deptLower
+      )
+    }
+
+    if (queryText) {
+      enriched = enriched.filter(item => {
+        const hay = [
+          item._id,
+          item.complaint,
+          item.patient?.name,
+          item.patient?.abhaId,
+          item.department?.name,
+          item.aiFindings?.recommendedDepartment,
+        ].filter(Boolean).join(' ').toLowerCase()
+        return hay.includes(queryText)
+      })
+    }
+
+    enriched.sort((a, b) => {
+      const ra = RISK_ORDER[String(a.riskLevel ?? 'LOW')] ?? 3
+      const rb = RISK_ORDER[String(b.riskLevel ?? 'LOW')] ?? 3
+      if (ra !== rb) return ra - rb
+      return new Date(b.createdAt ?? 0).getTime() - new Date(a.createdAt ?? 0).getTime()
+    })
+
+    response.json(enriched)
+  } catch (error) { next(error) }
+})
+
+app.get('/doctor/cases/:id', requireAuth, requireRole('DOCTOR'), async (request, response, next) => {
+  try {
+    const item: any = await Case.findById(request.params.id).lean()
+    if (!item) return response.status(404).json({ error: 'Case not found' })
+    const [patient, department, hospital, documents, patientDocuments, consultations, priorCases, priorConsultations, appointments, queues, registrations] = await Promise.all([
+      Patient.findById(item.patientId).lean(),
+      item.departmentId ? Department.findById(item.departmentId).lean() : null,
+      item.hospitalId ? Hospital.findById(item.hospitalId).lean() : null,
+      Document.find({ caseId: item._id }).sort({ createdAt: -1 }).lean(),
+      Document.find({ patientId: item.patientId, caseId: { $ne: item._id } }).sort({ createdAt: -1 }).limit(10).lean(),
+      Consultation.find({ caseId: item._id }).sort({ updatedAt: -1 }).lean(),
+      Case.find({ patientId: item.patientId, _id: { $ne: item._id } }).sort({ createdAt: -1 }).limit(10).lean(),
+      Consultation.find({ patientId: item.patientId, caseId: { $ne: item._id }, status: 'COMPLETED' }).sort({ completedAt: -1, createdAt: -1 }).limit(10).lean(),
+      Appointment.find({ caseId: item._id }).sort({ scheduledAt: -1 }).lean(),
+      Queue.find({ caseId: item._id }).sort({ createdAt: -1 }).lean(),
+      Registration.find({ caseId: item._id }).sort({ createdAt: -1 }).lean(),
+    ])
+    response.json({
+      ...item,
+      patient,
+      department,
+      hospital,
+      documents,
+      patientDocuments,
+      consultations,
+      history: { priorCases, priorConsultations },
+      careActivity: { appointments, queues, registrations },
+    })
+  } catch (error) { next(error) }
+})
+
+const consultationSchema = z.object({
+  caseId: z.string().min(1),
+  clinicalAssessment: z.string().optional().default(''),
+  clinicalNotes: z.string().optional().default(''),
+  diagnoses: z.array(z.object({ name: z.string().trim().min(1), code: z.string().optional(), notes: z.string().optional(), confirmed: z.boolean().optional() })).optional(),
+  diagnosis: z.array(z.object({ name: z.string().trim().min(1), code: z.string().optional(), notes: z.string().optional(), confirmed: z.boolean().optional() })).optional(),
+  prescriptions: z.array(z.object({
+    medicineName: z.string().trim().min(1),
+    strength: z.string().optional(),
+    dose: z.string().optional(),
+    frequency: z.string().optional(),
+    route: z.string().optional(),
+    duration: z.string().optional(),
+    instructions: z.string().optional(),
+  })).optional(),
+  prescription: z.unknown().optional(),
+  investigations: z.array(z.unknown()).default([]),
+  treatmentPlan: z.string().optional().default(''),
+  followUp: z.unknown().optional(),
+  status: z.enum(['DRAFT', 'COMPLETED']).default('DRAFT'),
+})
+
+app.post('/doctor/consultations', requireAuth, requireRole('DOCTOR'), async (request: AuthRequest, response, next) => {
+  try {
+    const doctor: any = await Doctor.findById(request.auth!.doctorId).lean()
+    const data = consultationSchema.parse(request.body)
+    const item: any = await Case.findById(data.caseId).lean()
+    if (!doctor || !item) return response.status(404).json({ error: 'Doctor or case not found' })
+
+    const normalizedDiagnoses = (data.diagnoses ?? data.diagnosis ?? []).map(d => ({ ...d, confirmed: data.status === 'COMPLETED' ? true : Boolean(d.confirmed) }))
+    const normalizedPrescriptions = Array.isArray(data.prescriptions)
+      ? data.prescriptions
+      : Array.isArray(data.prescription)
+        ? data.prescription
+        : []
+
+    if (data.status === 'COMPLETED' && !normalizedDiagnoses.length) {
+      return response.status(400).json({ error: 'Doctor confirmation requires at least one diagnosis' })
+    }
+
+    const consultation: any = await Consultation.create({
+      caseId: data.caseId,
+      patientId: item.patientId,
+      doctorId: String(doctor._id),
+      clinicalAssessment: data.clinicalAssessment,
+      clinicalNotes: data.clinicalNotes,
+      diagnoses: normalizedDiagnoses,
+      prescriptions: normalizedPrescriptions,
+      investigations: data.investigations,
+      treatmentPlan: data.treatmentPlan,
+      followUp: data.followUp,
+      status: data.status,
+      completedAt: data.status === 'COMPLETED' ? new Date() : undefined,
+    })
+
+    await Case.findByIdAndUpdate(item._id, {
+      status: data.status === 'COMPLETED' ? CaseStatus.CONSULTATION_COMPLETED : CaseStatus.CONSULTATION_IN_PROGRESS,
+    })
+
+    if (data.status === 'COMPLETED') {
+      await RecordVersion.create({
+        recordId: String(consultation._id),
+        patientId: item.patientId,
+        version: 1,
+        structuredRecord: {
+          diagnoses: normalizedDiagnoses,
+          prescriptions: normalizedPrescriptions,
+          investigations: data.investigations,
+          treatmentPlan: data.treatmentPlan,
+          followUp: data.followUp,
+        },
+        createdBy: request.auth!.sub,
+        role: request.auth!.role,
+        reason: 'Consultation completed by doctor',
+      })
+    }
+
+    await audit(request.auth!.sub, data.status === 'COMPLETED' ? 'CONSULTATION_COMPLETED' : 'CONSULTATION_SAVED_DRAFT', 'Consultation', String(consultation._id), { caseId: item._id, status: data.status })
+    response.status(201).json(consultation)
+  } catch (error) { next(error) }
+})
+
+app.put('/doctor/consultations/:id', requireAuth, requireRole('DOCTOR'), async (request: AuthRequest, response, next) => {
+  try {
+    const existing: any = await Consultation.findById(request.params.id).lean()
+    if (!existing) return response.status(404).json({ error: 'Consultation not found' })
+    if (existing.status === 'COMPLETED') return response.status(409).json({ error: 'Completed consultations cannot be overwritten' })
+
+    const data = consultationSchema.partial().parse({ ...request.body, caseId: existing.caseId })
+    const normalizedDiagnoses = data.diagnoses ?? data.diagnosis ?? existing.diagnoses ?? []
+    const normalizedPrescriptions = Array.isArray(data.prescriptions)
+      ? data.prescriptions
+      : Array.isArray(data.prescription)
+        ? data.prescription
+        : (existing.prescriptions ?? [])
+    const nextStatus = data.status ?? existing.status ?? 'DRAFT'
+
+    if (nextStatus === 'COMPLETED' && !normalizedDiagnoses.length) {
+      return response.status(400).json({ error: 'Doctor confirmation requires at least one diagnosis' })
+    }
+
+    const updated: any = await Consultation.findByIdAndUpdate(
+      existing._id,
+      {
+        $set: {
+          clinicalAssessment: data.clinicalAssessment ?? existing.clinicalAssessment,
+          clinicalNotes: data.clinicalNotes ?? existing.clinicalNotes,
+          diagnoses: normalizedDiagnoses.map((d: any) => ({ ...d, confirmed: nextStatus === 'COMPLETED' ? true : Boolean(d.confirmed) })),
+          prescriptions: normalizedPrescriptions,
+          investigations: data.investigations ?? existing.investigations ?? [],
+          treatmentPlan: data.treatmentPlan ?? existing.treatmentPlan,
+          followUp: data.followUp !== undefined ? data.followUp : existing.followUp,
+          status: nextStatus,
+          completedAt: nextStatus === 'COMPLETED' ? new Date() : undefined,
+        },
+      },
+      { new: true },
+    ).lean()
+
+    await Case.findByIdAndUpdate(existing.caseId, {
+      status: nextStatus === 'COMPLETED' ? CaseStatus.CONSULTATION_COMPLETED : CaseStatus.CONSULTATION_IN_PROGRESS,
+    })
+
+    if (nextStatus === 'COMPLETED') {
+      await RecordVersion.create({
+        recordId: String(updated._id),
+        patientId: existing.patientId,
+        version: 1,
+        structuredRecord: {
+          diagnoses: updated.diagnoses,
+          prescriptions: updated.prescriptions,
+          investigations: updated.investigations,
+          treatmentPlan: updated.treatmentPlan,
+          followUp: updated.followUp,
+        },
+        createdBy: request.auth!.sub,
+        role: request.auth!.role,
+        reason: 'Consultation completed by doctor',
+      })
+    }
+
+    await audit(request.auth!.sub, nextStatus === 'COMPLETED' ? 'CONSULTATION_COMPLETED' : 'CONSULTATION_UPDATED_DRAFT', 'Consultation', String(updated._id), { caseId: existing.caseId, status: nextStatus })
+    response.json(updated)
+  } catch (error) { next(error) }
+})
 
 app.post('/documents/upload', requireAuth, requireRole('PATIENT'), upload.single('file'), async (request: AuthRequest, response, next) => { try { if (!request.file) return response.status(400).json({ error: 'A PDF, JPG, JPEG, or PNG file is required' }); const patient = await patientOf(request); if (!patient) return response.status(404).json({ error: 'Patient profile not found' }); const fileHash = await new Promise<string>((resolve, reject) => { const stream = fs.createReadStream(request.file!.path); const digest = crypto.createHash('sha256'); stream.on('data', chunk => digest.update(chunk)); stream.on('end', () => resolve(digest.digest('hex'))); stream.on('error', reject) }); const item = await Document.create({ patientId: String(patient._id), caseId: request.body.caseId, type: request.body.type ?? 'OTHER', fileName: request.file.originalname, storagePath: request.file.path, mimeType: request.file.mimetype, fileSize: request.file.size, fileHash, processingStatus: DocumentStatus.UPLOADED }); response.status(201).json(item) } catch (error) { next(error) } })
 app.get('/documents/:id', requireAuth, async (request: AuthRequest, response, next) => { try { const item: any = await Document.findById(request.params.id).lean(); if (!item || request.auth?.role === 'PATIENT' && item.patientId !== request.auth.patientId) return response.status(404).json({ error: 'Document not found or not authorized' }); response.json(item) } catch (error) { next(error) } })
@@ -148,9 +695,36 @@ function startSelfPing() {
   console.log(`[Self-Ping] Keep-alive timer active (every 10 mins) targeting ${targetUrl}`)
 }
 
+const CORE_DEPARTMENTS = [
+  'General Medicine',
+  'Gastroenterology',
+  'Cardiology',
+  'Pulmonology',
+  'Neurology',
+  'Orthopedics',
+  'Dermatology',
+  'ENT',
+  'Diagnostics',
+]
+
+async function ensureCoreDepartments() {
+  let primaryHospital: any = await Hospital.findOne().lean()
+  if (!primaryHospital) {
+    primaryHospital = await Hospital.create({ name: 'City Care Hospital' })
+  }
+  const existing: any[] = await Department.find().lean()
+  const existingNames = new Set(existing.map(d => String(d.name).toLowerCase()))
+  const missing = CORE_DEPARTMENTS.filter(name => !existingNames.has(name.toLowerCase()))
+  if (missing.length > 0) {
+    await Department.insertMany(missing.map(name => ({ name, hospitalId: String(primaryHospital._id) })))
+    console.log(`Added missing core departments: ${missing.join(', ')}`)
+  }
+}
+
 if (process.env.NODE_ENV !== 'test' && !isTestProcess) {
   connectDatabase().then(async () => {
     await seedIfEmpty().catch(err => console.error('Auto-seed error:', err))
+    await ensureCoreDepartments().catch(err => console.error('Department sync error:', err))
     app.listen(port, () => {
       console.log(`CareKare API listening on http://localhost:${port}`)
       startSelfPing()

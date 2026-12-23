@@ -1,1 +1,1 @@
-{"root":["./src/app.tsx","./src/main.tsx","./src/vite-env.d.ts","./src/services/api.ts"],"errors":true,"version":"5.7.3"}
+{"root":["./src/app.tsx","./src/main.tsx","./src/vite-env.d.ts","./src/components/doctorcasereview.tsx","./src/components/newcaseflow.tsx","./src/components/voiceinputbutton.tsx","./src/services/api.ts","./src/services/session.ts"],"version":"5.7.3"}
